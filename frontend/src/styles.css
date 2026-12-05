@@ -100,3 +100,14 @@ th { color: var(--青); font-weight: 700; background: rgba(15,92,90,0.06); }
   .壳 { grid-template-columns: 1fr; }
   .轨 { flex-direction: row; flex-wrap: wrap; }
 }
+
+/* 粘滞 */
+.徽 li.危 { background: #f6e3dd; border-color: var(--危); }
+.徽 li.危 b { color: var(--危); }
+.徽 b.阈 { font-size: 0.92rem; }
+button.危 { background: var(--危); border-color: var(--危); }
+button.小 { padding: 0.1rem 0.4rem; font-size: 0.76rem; margin-left: 0.25rem; }
+tr.粘行 td { background: rgba(163, 59, 42, 0.07); }
+tr.粘行 td:first-child { box-shadow: inset 3px 0 0 var(--危); }
+.粘区 { margin-top: 1.1rem; }
+.粘区 h3 { font-family: "Fraunces", Georgia, serif; font-size: 1.05rem; color: var(--危); margin: 0 0 0.5rem; }

@@ -5,6 +5,8 @@ import hashlib
 import time
 from typing import Any
 
+from app.modules import 负粘滞守门
+
 
 DDL = """
 CREATE TABLE IF NOT EXISTS 问询池 (
@@ -27,7 +29,10 @@ CREATE TABLE IF NOT EXISTS 负缓存格 (
   拒因 TEXT NOT NULL,
   TTL秒 INTEGER NOT NULL,
   入时 REAL NOT NULL,
-  态 TEXT NOT NULL
+  态 TEXT NOT NULL,
+  粘滞世代 INTEGER NOT NULL DEFAULT 0,
+  粘滞证号 TEXT,
+  粘滞位置 TEXT NOT NULL DEFAULT '无'
 );
 CREATE TABLE IF NOT EXISTS 寿期扫 (
   扫次 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,11 +66,41 @@ CREATE TABLE IF NOT EXISTS 半截脏 (
   键 TEXT PRIMARY KEY,
   脏 INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS 粘滞证 (
+  证号 TEXT PRIMARY KEY,
+  名键 TEXT NOT NULL,
+  粘滞世代 INTEGER NOT NULL,
+  位置 TEXT NOT NULL,
+  账号 TEXT,
+  时 REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 粘滞拦截账 (
+  拦截号 TEXT PRIMARY KEY,
+  名键 TEXT NOT NULL,
+  粘阈号 TEXT NOT NULL,
+  粘滞世代 INTEGER NOT NULL,
+  证号 TEXT,
+  被压问号 TEXT,
+  时 REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS 负缓存格_粘证索引 ON 负缓存格(粘滞证号);
+CREATE INDEX IF NOT EXISTS 负缓存格_名键索引 ON 负缓存格(名键, 态);
+CREATE INDEX IF NOT EXISTS 粘滞证_名键索引 ON 粘滞证(名键);
+CREATE INDEX IF NOT EXISTS 粘滞拦截账_名键索引 ON 粘滞拦截账(名键);
 """
 
 
 def 初始化(c) -> None:
     c.executescript(DDL)
+    # 旧库补列：粘滞世代 / 粘滞证号 / 粘滞位置
+    已有列 = {r[1] for r in c.execute("PRAGMA table_info(负缓存格)").fetchall()}
+    for 列, 声明 in (
+        ("粘滞世代", "INTEGER NOT NULL DEFAULT 0"),
+        ("粘滞证号", "TEXT"),
+        ("粘滞位置", "TEXT NOT NULL DEFAULT '无'"),
+    ):
+        if 列 not in 已有列:
+            c.execute(f"ALTER TABLE 负缓存格 ADD COLUMN {列} {声明}")
     c.commit()
 
 
@@ -86,13 +121,21 @@ def 清场归零(c) -> dict:
         "命中账",
         "权威答",
         "半截脏",
+        "粘滞证",
+        "粘滞拦截账",
     ):
         c.execute(f"DELETE FROM {t}")
     c.execute("DELETE FROM 权威源")
     c.execute("INSERT INTO 权威源(源号,名,态) VALUES(?,?,?)", ("源甲", "主权威", "开"))
     c.execute("INSERT INTO 权威源(源号,名,态) VALUES(?,?,?)", ("源乙", "备权威", "开"))
-    # 权威侧预置几条可答
-    for 键, 答 in (("svc.local", "10.0.0.8"), ("api.edge", "10.0.0.9"), ("ghost.gone", "")):
+    # 权威侧预置几条可答；正灌键与解粘键拆开，两键均可权威回填
+    for 键, 答 in (
+        ("svc.local", "10.0.0.8"),
+        ("api.edge", "10.0.0.9"),
+        ("ghost.gone", ""),
+        ("svc.nx", "10.0.0.21"),
+        ("svc.nx.rel", "10.0.0.22"),
+    ):
         if 答:
             c.execute(
                 "INSERT INTO 权威答(名键,应答摘要,源号) VALUES(?,?,?)",
@@ -100,7 +143,9 @@ def 清场归零(c) -> dict:
             )
     c.execute("DELETE FROM 半截脏")
     c.execute("INSERT INTO 半截脏(键,脏) VALUES('回填',0)")
+    # seed 写死 svc.nx 已负粘；解粘键 svc.nx.rel 不植粘
     c.commit()
+    负粘滞守门.植入初始粘滞(c, 负粘滞守门.正灌键, 世代=7)
     return {"ok": True, "权威源": 2}
 
 
@@ -124,7 +169,12 @@ def 灌一撮问询(c, 条数: int = 3) -> dict:
             (键,),
         ).fetchone()
         账号 = f"账-{问号}"
-        if 正:
+        # 负粘滞守门：粘滞世代未解时，正格一律不得抬为正命中
+        粘 = 负粘滞守门.粘滞态(c, 键)
+        if 粘:
+            命中态 = "负命中"
+            c.execute("UPDATE 问询池 SET 态=? WHERE 问号=?", ("已答", 问号))
+        elif 正:
             命中态 = "正命中"
             c.execute("UPDATE 问询池 SET 态=? WHERE 问号=?", ("已答", 问号))
         elif 负:
@@ -165,9 +215,13 @@ def 扫废到期(c, 现在: float | None = None) -> dict:
         if row["入时"] + row["TTL秒"] <= now:
             c.execute("UPDATE 正缓存格 SET 态='废' WHERE 格号=?", (row["格号"],))
             废正 += 1
-    for row in c.execute("SELECT 格号,入时,TTL秒 FROM 负缓存格 WHERE 态='活'").fetchall():
+    for row in c.execute("SELECT 格号,名键,入时,TTL秒 FROM 负缓存格 WHERE 态='活'").fetchall():
         if row["入时"] + row["TTL秒"] <= now:
-            c.execute("UPDATE 负缓存格 SET 态='废' WHERE 格号=?", (row["格号"],))
+            c.execute(
+                "UPDATE 负缓存格 SET 态='废',粘滞世代=0,粘滞证号=NULL,粘滞位置='无' WHERE 格号=?",
+                (row["格号"],),
+            )
+            c.execute("DELETE FROM 粘滞证 WHERE 名键=?", (row["名键"],))
             废负 += 1
     c.execute(
         "INSERT INTO 寿期扫(废正,废负,扫时) VALUES(?,?,?)",
@@ -178,10 +232,42 @@ def 扫废到期(c, 现在: float | None = None) -> dict:
 
 
 def 权威刷新回填(c, 名键: str = "svc.local") -> dict:
+    # 负粘滞守门：粘滞世代未解时，正灌不得抬同名键为正命中
+    粘 = 负粘滞守门.粘滞态(c, 名键)
+    if 粘:
+        try:
+            证 = 负粘滞守门.粘滞证翻查(c, 名键)
+        except ValueError:
+            证 = None
+        拦截号 = f"拦-刷-{名键}-{int(_now() * 1000)}"
+        c.execute(
+            "INSERT INTO 粘滞拦截账(拦截号,名键,粘阈号,粘滞世代,证号,被压问号,时)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (拦截号, 名键, 粘["粘阈号"], 粘["粘滞世代"], (证 or {}).get("证号"), None, _now()),
+        )
+        c.commit()
+        return {
+            "ok": False,
+            "错码": 负粘滞守门.错码_负粘破,
+            "名键": 名键,
+            "粘滞世代": 粘["粘滞世代"],
+            "粘阈号": 粘["粘阈号"],
+            "证号": (证 or {}).get("证号"),
+            "缺证": 证 is None,
+            "胜方": "粘滞",
+        }
     权 = c.execute("SELECT * FROM 权威答 WHERE 名键=?", (名键,)).fetchone()
     if not 权:
         return {"ok": False, "错码": "权威无答", "名键": 名键}
-    # 废旧活正格再写新
+    # 放行：负旗灭，再废旧活正格写新
+    负旗灭 = 0
+    for 负 in c.execute("SELECT 格号 FROM 负缓存格 WHERE 名键=? AND 态='活'", (名键,)).fetchall():
+        c.execute(
+            "UPDATE 负缓存格 SET 态='废',粘滞世代=0,粘滞证号=NULL,粘滞位置='无' WHERE 格号=?",
+            (负["格号"],),
+        )
+        负旗灭 += 1
+    c.execute("DELETE FROM 粘滞证 WHERE 名键=?", (名键,))
     c.execute("UPDATE 正缓存格 SET 态='废' WHERE 名键=? AND 态='活'", (名键,))
     ts = _now()
     格号 = f"正-刷-{int(ts)}"
@@ -195,7 +281,7 @@ def 权威刷新回填(c, 名键: str = "svc.local") -> dict:
         (账号, f"刷-{int(ts)}", 名键, "权威回填", ts),
     )
     c.commit()
-    return {"ok": True, "格号": 格号, "名键": 名键}
+    return {"ok": True, "格号": 格号, "名键": 名键, "负旗灭": 负旗灭}
 
 
 def 半截回填(c, 名键: str = "api.edge") -> dict:
@@ -215,7 +301,9 @@ def 析核对(c) -> dict:
     开源 = c.execute("SELECT COUNT(*) FROM 权威源 WHERE 态='开'").fetchone()[0]
     环占用对齐 = 正活 >= 0 and 开源 > 0
     水位未越尾 = True
-    核对位 = "通过" if (环占用对齐 and not 半截脏 and 命中 >= 0) else "未齐"
+    粘滞行 = 负粘滞守门.析核对粘滞(c)
+    粘滞违规 = any(not r["合规"] for r in 粘滞行)
+    核对位 = "通过" if (环占用对齐 and not 半截脏 and 命中 >= 0 and not 粘滞违规) else "未齐"
     return {
         "核对位": 核对位,
         "正格活": 正活,
@@ -225,6 +313,8 @@ def 析核对(c) -> dict:
         "半截脏": 半截脏,
         "环占用对齐": 环占用对齐,
         "水位未越尾": 水位未越尾,
+        "粘滞违规": 粘滞违规,
+        "粘滞行": 粘滞行,
     }
 
 
@@ -238,6 +328,8 @@ def 列表(c, 名: str) -> list[dict[str, Any]]:
         "权威答",
         "命中账",
         "空桩",
+        "粘滞证",
+        "粘滞拦截账",
     }
     if 名 not in 允许:
         raise ValueError(f"未知表:{名}")
@@ -246,6 +338,7 @@ def 列表(c, 名: str) -> list[dict[str, Any]]:
 
 
 def 情概况(c) -> dict:
+    粘 = 负粘滞守门.粘滞情(c, 负粘滞守门.正灌键)
     return {
         "问询": c.execute("SELECT COUNT(*) FROM 问询池").fetchone()[0],
         "正活": c.execute("SELECT COUNT(*) FROM 正缓存格 WHERE 态='活'").fetchone()[0],
@@ -253,4 +346,5 @@ def 情概况(c) -> dict:
         "命中": c.execute("SELECT COUNT(*) FROM 命中账").fetchone()[0],
         "权威开": c.execute("SELECT COUNT(*) FROM 权威源 WHERE 态='开'").fetchone()[0],
         "空桩": c.execute("SELECT COUNT(*) FROM 空桩").fetchone()[0],
+        "粘滞": 粘,
     }

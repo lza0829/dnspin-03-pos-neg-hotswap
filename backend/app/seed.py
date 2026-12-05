@@ -1,5 +1,6 @@
 from app.db import 连接
 from app.modules import 析钉栈
+from app.modules import 负粘滞守门
 
 空桩说明 = {
     "半截回填回滚": "空桩待实装",
@@ -31,6 +32,7 @@ def 初始化库() -> None:
     c = 连接()
     try:
         析钉栈.初始化(c)
+        负粘滞守门.半写清查(c)
         for 名, 说明 in 空桩说明.items():
             c.execute(
                 "INSERT OR IGNORE INTO 空桩(名,说明,态) VALUES(?,?,?)",
